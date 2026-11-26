@@ -8,6 +8,9 @@ parser.add_argument('video',type=Path)
 parser.add_argument('--output',type=Path,default=Path('outputs/annotated.mp4'))
 parser.add_argument('--roi',help='JSON polygon [[x,y],...] in original-frame pixels')
 parser.add_argument('--line',help='JSON directed line [[x,y],[x,y]] in resized-frame pixels')
+parser.add_argument('--line-space', choices=['processed', 'original'], default='processed',
+                    help='Coordinate space of a supplied counting line')
+parser.add_argument('--summary', type=Path, help='Optional JSON output with counts in both directions')
 args=parser.parse_args();VIDEO_PATH=args.video
 args.output.parent.mkdir(parents=True,exist_ok=True)
 probe=cv2.VideoCapture(str(VIDEO_PATH));ok,frame0=probe.read();probe.release()
@@ -171,19 +174,9 @@ class CentroidTracker:
 OUTPUT_PATH=str(args.output)
 height,width=frame0.shape[:2]
 ROI_POLY=json.loads(args.roi) if args.roi else [[0,0],[width-1,0],[width-1,height-1],[0,height-1]]
-roi_mask_full=np.zeros(frame0.shape[:2],dtype=np.uint8)
-cv2.fillPoly(roi_mask_full,[np.array(ROI_POLY,dtype=np.int32)],255)
-scale=min(1,DOWNSCALE_WIDTH/width) if DOWNSCALE_WIDTH else 1
-proc_width,proc_height=int(width*scale),int(height*scale)
-COUNT_LINE=json.loads(args.line) if args.line else [[0,int(proc_height*.65)],[proc_width-1,int(proc_height*.65)]]
-A=np.array(COUNT_LINE[0],dtype=np.float32);B=np.array(COUNT_LINE[1],dtype=np.float32)
-AB=B-A
-if not np.any(AB):raise ValueError('Counting line endpoints must differ')
-AB_norm=AB/np.linalg.norm(AB)
-
-def side(pt):
-    p = np.array(pt, dtype=np.float32)
-    return np.sign((B[0] - A[0]) * (p[1] - A[1]) - (B[1] - A[1]) * (p[0] - A[0]))
+polygon = np.asarray(ROI_POLY, dtype=float)
+if polygon.ndim != 2 or polygon.shape[1] != 2 or len(polygon) < 3 or not np.isfinite(polygon).all():
+    raise ValueError('ROI must contain at least three finite [x, y] points')
 # Open the video file and get the FPS
 cap = open_video(VIDEO_PATH)
 fps = cap.get(cv2.CAP_PROP_FPS)
@@ -195,10 +188,20 @@ if not ok:
     raise RuntimeError("Cannot read first frame for sizing.")
 h, w = first_frame.shape[:2]
 
-# Resize the ROI mask to match the current frame's size
-roi_mask_proc = roi_mask_full
-if roi_mask_proc.shape[:2] != (h, w):
-    roi_mask_proc = cv2.resize(roi_mask_proc, (w, h), interpolation=cv2.INTER_NEAREST)
+scale = np.array([w / width, h / height])
+roi_polygon = np.rint(polygon * scale).astype(np.int32)
+roi_mask_proc = np.zeros((h, w), dtype=np.uint8)
+cv2.fillPoly(roi_mask_proc, [roi_polygon], 255)
+line = np.array(json.loads(args.line) if args.line else [[0, int(h * .65)], [w - 1, int(h * .65)]], dtype=float)
+if line.shape != (2, 2) or not np.isfinite(line).all() or np.array_equal(line[0], line[1]):
+    raise ValueError('The counting line must have two distinct finite [x, y] endpoints')
+if args.line and args.line_space == 'original':
+    line *= scale
+A, B = line
+AB = B - A
+
+def signed_side(point):
+    return AB[0] * (point[1] - A[1]) - AB[1] * (point[0] - A[0])
 
 # Initialize video writer for the output video with the specified codec and FPS
 fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -222,7 +225,8 @@ kernel3 = np.ones((3,3), np.uint8)
 kernel5 = np.ones((5,5), np.uint8)
 
 # Initialize variables for counting
-tracks_hist = defaultdict(lambda: deque(maxlen=2))
+last_off_line = {}
+reverse_count = 0
 count_total = 0
 counted_ids = set()
 
@@ -247,7 +251,7 @@ while True:
     prev_gray = gray
 
     # Combine foreground and frame difference results
-    motion = cv2.bitwise_and(fg_th, df_th)
+    motion = fg_th
     motion = cv2.morphologyEx(motion, cv2.MORPH_OPEN, kernel3, iterations=OPEN_ITERS)
     motion = cv2.dilate(motion, kernel5, iterations=DILATE_ITERS)
 
@@ -258,6 +262,8 @@ while True:
         if cv2.contourArea(c) < MIN_CONTOUR_AREA:
             continue
         x, y, wbox, hbox = cv2.boundingRect(c)
+        if not cv2.countNonZero(df_th[y:y + hbox, x:x + wbox]):
+            continue
         cx, cy = x + wbox // 2, y + hbox // 2
         if roi_mask_proc[cy, cx] == 0:
             continue
@@ -266,25 +272,38 @@ while True:
     # Update the tracker with new detections
     objects = tracker.update(detections)
 
-    # Directional counting: City Centre → Downtown (A→B)
-    for oid, (cx, cy) in objects.items():
-        tracks_hist[oid].append((int(cx), int(cy)))
-        if oid in counted_ids or len(tracks_hist[oid]) < 2:
+    # Use consecutive off-line observations so a centroid landing on the line still counts.
+    for oid in set(last_off_line) - set(objects):
+        last_off_line.pop(oid)
+        counted_ids.discard(oid)
+    for oid, point in objects.items():
+        if tracker.disappeared[oid] or oid in counted_ids:
             continue
-        p_prev = np.array(tracks_hist[oid][-2], dtype=np.float32)
-        p_cur  = np.array(tracks_hist[oid][-1], dtype=np.float32)
-
-        # Check if the object crosses from the A-side to the B-side (City Centre → Downtown)
-        if side(p_prev) > 0 and side(p_cur) < 0:
-            move = p_cur - p_prev
-            count_total += 1
+        current = np.asarray(point, dtype=float)
+        side = signed_side(current)
+        if side == 0:
+            continue
+        previous = last_off_line.get(oid)
+        last_off_line[oid] = current
+        if previous is None:
+            continue
+        before = signed_side(previous)
+        if before * side >= 0:
+            continue
+        crossing = previous + (current - previous) * (before / (before - side))
+        fraction = np.dot(crossing - A, AB) / np.dot(AB, AB)
+        if 0 <= fraction <= 1:
             counted_ids.add(oid)
+            if before > 0:
+                count_total += 1
+            else:
+                reverse_count += 1
 
     # Visualization
     vis = frame.copy()
     if DRAW:
         # Draw ROI and counting line
-        cv2.polylines(vis, [np.array(ROI_POLY, np.int32)], True, (0,255,255), 2)
+        cv2.polylines(vis, [roi_polygon], True, (0,255,255), 2)
         cv2.line(vis, tuple(A.astype(int)), tuple(B.astype(int)), (255,0,0), 2)
         # Draw bounding boxes and IDs
         for (x, y, wbox, hbox) in detections:
@@ -296,7 +315,7 @@ while True:
         # Overlay counts and rate (Cars per minute)
         minutes = (frame_idx / (fps if fps and fps > 0 else 25.0)) / 60.0
         cpm = (count_total / minutes) if minutes > 0 else 0.0
-        cv2.putText(vis, f"Count (City Centre -> Downtown): {count_total}", (20, 30),
+        cv2.putText(vis, f"Forward {count_total}  Reverse {reverse_count}", (20, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (40,220,40), 2)
         cv2.putText(vis, f"Cars/min: {cpm:.2f}", (20, 60),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (40,220,40), 2)
@@ -315,7 +334,12 @@ cpm = (count_total / minutes) if minutes > 0 else 0.0
 print(f"Processed {frame_idx} frames in {t1 - t0:.2f}s")
 print(f"VIDEO: {Path(VIDEO_PATH).name}")
 print(f"Total (City Centre -> Downtown): {count_total}")
+print(f"Reverse: {reverse_count}")
 print(f"Cars/min: {cpm:.3f}")
+if args.summary:
+    args.summary.parent.mkdir(parents=True, exist_ok=True)
+    args.summary.write_text(json.dumps({"forward": count_total, "reverse": reverse_count,
+                                      "frames_processed": frame_idx}, indent=2) + "\n")
 print(f"Annotated video saved to: {OUTPUT_PATH}")
 
 
