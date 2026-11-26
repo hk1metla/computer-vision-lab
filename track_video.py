@@ -317,8 +317,9 @@ while True:
         cpm = (count_total / minutes) if minutes > 0 else 0.0
         cv2.putText(vis, f"Forward {count_total}  Reverse {reverse_count}", (20, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (40,220,40), 2)
-        cv2.putText(vis, f"Cars/min: {cpm:.2f}", (20, 60),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (40,220,40), 2)
+        if minutes >= 1:
+            cv2.putText(vis, f"Cars/min: {cpm:.2f}", (20, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (40,220,40), 2)
 
     # Write the frame to the output video
     writer.write(vis if DRAW else frame)
@@ -335,7 +336,8 @@ print(f"Processed {frame_idx} frames in {t1 - t0:.2f}s")
 print(f"VIDEO: {Path(VIDEO_PATH).name}")
 print(f"Total (City Centre -> Downtown): {count_total}")
 print(f"Reverse: {reverse_count}")
-print(f"Cars/min: {cpm:.3f}")
+if minutes >= 1:
+    print(f"Cars/min: {cpm:.3f}")
 if args.summary:
     args.summary.parent.mkdir(parents=True, exist_ok=True)
     args.summary.write_text(json.dumps({"forward": count_total, "reverse": reverse_count,
