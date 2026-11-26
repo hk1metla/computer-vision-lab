@@ -27,4 +27,4 @@ Provide an optional polygon with `--roi '[[20,50],[900,50],[900,580],[20,580]]'`
 
 MOG2 estimates foreground extent. Frame differences gate moving components. Morphology cleans the foreground before centroid tracking. The same scaled polygon supplies both the detection mask and its drawn outline.
 
-These tests check counting geometry in controlled footage. Shadows, camera motion and occlusion can merge or split tracks. Real-road precision and recall require labelled crossings from each deployment scene. Earlier notebook experiments and source history are documented in [SOURCES.md](SOURCES.md).
+These tests check counting geometry in controlled footage. Shadows, camera motion and occlusion can merge or split tracks. Real-road precision and recall require labelled crossings from each deployment scene. [Original tracking notebooks](notebooks/)
